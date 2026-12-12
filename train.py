@@ -57,11 +57,11 @@ BASELINE = {
     "epochs": 500,
     "learning_rate": 0.0005,
     "weight_decay": 1e-5,
-    "lr_scheduler": "none",            # "none", "cosine", "plateau"
+    "lr_scheduler": "cosine",            # "none", "cosine", "plateau"
     # DUNE / BUDDY sizes
     "hidden_channels": 128,
     "dune_layers": 2,
-    "taylor_terms": 2,
+    "taylor_terms": 6,
     "dune_dropout": 0.0,
     "max_hash_hops": 2,
     "minhash_num_perm": 128,
@@ -70,7 +70,7 @@ BASELINE = {
     "label_dropout": 0.3,              # was 0.5
     "output_scale": 10.0,
     "use_feature": True,
-    "add_normed_features": False,
+    "add_normed_features": True,
     "use_zero_one": True,
     "floor_sf": True,
     # data protocol
@@ -80,9 +80,11 @@ BASELINE = {
     # signed / directional context
     "node_features": "signed",         # "signed" or "legacy"
     "dune_signed": "pos_neg",          # "none", "pos_neg", "all_pos_neg"
-    "structural_sets": DIRECTIONAL_SETS + SIGNED_SETS,
-    "dune_jk": False,                  # jumping-knowledge concat inside DUNE encoder
-    "id_embedding_dim": 0,             # >0 adds a regularised node-ID branch
+    "structural_sets": DIRECTIONAL_SETS + SIGNED_SETS + [
+        "pn_io", "np_io", "pn_oi", "np_oi",
+    ],
+    "dune_jk": True,                   # jumping-knowledge concat inside DUNE encoder
+    "id_embedding_dim": 16,             # >0 adds a regularised node-ID branch
     "id_emb_dropout": 0.3,
     # fusion / raw features
     "fusion": "mlp",                   # "mlp" or "linear"
@@ -94,7 +96,7 @@ BASELINE = {
     "lambda_cls": 1.0,
     "lambda_reg": 1.0,                 # Huber regression kept as auxiliary task
     "regression_loss": "huber",        # "mse", "l1", "huber"
-    "class_weighting": "effective",    # "none", "inverse_sqrt", "effective"
+    "class_weighting": "none",         # "none", "inverse_sqrt", "effective"
     "class_weight_beta": 0.99,
     "class_weight_max": 10.0,          # cap after normalisation; 0 = no cap
 }
@@ -157,7 +159,7 @@ PARAMETER_SWEEP = {
     "hll_p": [6, 10, 12],
     "feature_dropout": [0.0, 0.1, 0.2, 0.5],
     "label_dropout": [0.0, 0.1, 0.2,0.3,0.4, 0.5],
-    "output_scale": [5.0,10.0 15.0],
+    "output_scale": [5.0, 10.0, 15.0],
     "use_feature": [False],
     "add_normed_features": [True],
     "use_zero_one": [False],
@@ -245,6 +247,8 @@ def validate_config(cfg):
         raise ValueError("weight_decay must be >= 0")
     if cfg["hidden_channels"] < 2 or cfg["dune_layers"] < 1:
         raise ValueError("hidden_channels must be >= 2 and dune_layers >= 1")
+    if cfg["hidden_channels"] % 2 != 0:
+        raise ValueError("hidden_channels must be even to preserve complex DUNE phases")
     if cfg["taylor_terms"] < 1:
         raise ValueError("taylor_terms must be >= 1")
     if cfg["max_hash_hops"] not in (1, 2, 3):
@@ -382,6 +386,15 @@ def classification_loss(cls_out, class_ids, sample_weights, cfg):
     return weighted_mean(per_example, sample_weights)
 
 
+def pairwise_auc_loss(pos_scores, neg_scores, max_pairs=4096):
+    if pos_scores.numel() == 0 or neg_scores.numel() == 0:
+        return pos_scores.new_tensor(0.0)
+    num_pairs = min(max_pairs, pos_scores.numel() * neg_scores.numel())
+    pos_idx = torch.randint(0, pos_scores.numel(), (num_pairs,), device=pos_scores.device)
+    neg_idx = torch.randint(0, neg_scores.numel(), (num_pairs,), device=neg_scores.device)
+    return F.softplus(-(pos_scores[pos_idx] - neg_scores[neg_idx])).mean()
+
+
 def total_loss(out, y, class_ids, class_weights, cfg):
     sample_weights = class_weights[class_ids]
     parts = {}
@@ -393,6 +406,17 @@ def total_loss(out, y, class_ids, class_weights, cfg):
     if cfg["cls_loss"] != "none" and cfg["lambda_cls"] > 0:
         parts["cls"] = classification_loss(out["cls"], class_ids, sample_weights, cfg)
         loss = loss + cfg["lambda_cls"] * parts["cls"]
+    if cfg["cls_loss"] == "ce" and out["cls"] is not None:
+        sign_logit = (
+            torch.logsumexp(out["cls"][:, 10:], dim=1)
+            - torch.logsumexp(out["cls"][:, :10], dim=1)
+        )
+        is_pos = y > 0
+        parts["bce_sign"] = F.binary_cross_entropy_with_logits(
+            sign_logit, is_pos.float())
+        parts["auc_rank"] = pairwise_auc_loss(
+            sign_logit[is_pos], sign_logit[~is_pos])
+        loss = loss + parts["bce_sign"] + parts["auc_rank"]
     return loss, parts
 
 
@@ -499,7 +523,7 @@ def per_class_table(y_true, y_pred, split, method):
     } for i, c in enumerate(RATING_CLASSES)]
 
 
-def calculate_metrics(y_true, y_pred, output_scale):
+def calculate_metrics(y_true, y_pred, output_scale, auc_score_override=None):
     from sklearn.metrics import (
         accuracy_score, f1_score, mean_absolute_error, mean_squared_error,
         precision_score, recall_score, r2_score, roc_auc_score,
@@ -513,8 +537,9 @@ def calculate_metrics(y_true, y_pred, output_scale):
     pred_binary = (pred > 0).astype(np.int64)
     rmse = float(np.sqrt(mean_squared_error(y, pred)))
     pcc = 0.0 if (np.std(y) == 0 or np.std(pred) == 0) else float(np.corrcoef(y, pred)[0, 1])
+    auc_scores = pred if auc_score_override is None else auc_score_override
     try:
-        auc = float(roc_auc_score(true_binary, pred))
+        auc = float(roc_auc_score(true_binary, auc_scores))
     except ValueError:
         auc = None
 
@@ -563,6 +588,9 @@ def forward_context(model, ctx, query_edges, sf, cfg):
         dst_degree=ctx.degrees[query_edges[1]] if use_deg else None,
         pos_edge_index=ctx.pos_edges,
         neg_edge_index=ctx.neg_edges,
+        all_edge_weight=ctx.all_weights,
+        pos_edge_weight=ctx.pos_weights,
+        neg_edge_weight=ctx.neg_weights,
     )
 
 
@@ -593,7 +621,18 @@ def predict(model, contexts, query_edges, sf_list, cfg):
 
 def evaluate_predictions(y_np, reg_np, probs_np, cfg):
     """Regression metrics + nearest-rating and direct-classifier 20-class metrics."""
-    metrics = calculate_metrics(y_np, reg_np, cfg["output_scale"])
+    auc_score = reg_np
+    if probs_np is not None:
+        positive_probability = np.clip(
+            probs_np[:, 10:].sum(axis=1), 1e-6, 1.0 - 1e-6)
+        classifier_logit = np.log(
+            positive_probability / (1.0 - positive_probability))
+        auc_score = (
+            0.5 * (reg_np / cfg["output_scale"])
+            + 0.5 * np.tanh(classifier_logit / 2.0)
+        )
+    metrics = calculate_metrics(
+        y_np, reg_np, cfg["output_scale"], auc_score_override=auc_score)
     y_int = y_np.astype(np.int64)
     nearest = threshold_predictions(reg_np, default_class_thresholds())
     metrics.update(suffix_metrics(calculate_20class_metrics(y_int, nearest), "nearest"))
@@ -693,8 +732,7 @@ def run_single(args, cfg, seed, run_dir, logger):
     run_dir.mkdir(parents=True, exist_ok=False)
 
     has_cls = cfg["cls_loss"] != "none"
-    selection_key = ("Macro_F1_20class_direct_classifier" if has_cls
-                     else "Macro_F1_20class_nearest")
+    selection_key = "AUROC"
 
     cfg_saved = copy.deepcopy(cfg)
     cfg_saved.update({

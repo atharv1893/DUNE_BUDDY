@@ -168,21 +168,24 @@ class DirectedUnitaryGCNConvLayer(nn.Module):
         )
         self.model = TaylorGCNConv(base_conv(dim_in, dim_out, **kwargs), T=T)
 
-    def forward(self, x, edge_index):
+    def forward(self, x, edge_index, edge_weight=None):
         x_in = x
 
         if x.requires_grad:
-            x = checkpoint(lambda t: self.model(t, edge_index), x)
+            x = checkpoint(
+                lambda t: self.model(t, edge_index, edge_weight=edge_weight), x
+            )
         else:
-            x = self.model(x, edge_index)
+            x = self.model(x, edge_index, edge_weight=edge_weight)
         if getattr(self, 'bias_real', None) is not None and getattr(self, 'bias_imag', None) is not None:
             x = x + torch.complex(self.bias_real, self.bias_imag)
         x = self.act(x)
 
+        x = torch.cat([x.real, x.imag], dim=-1)
         if self.residual:
             x = x_in + x  # residual connection
 
-        return x.real
+        return x
 
 class ComplexGCNConv(MessagePassing):
     _cached_edge_index: Optional[OptPairTensor]

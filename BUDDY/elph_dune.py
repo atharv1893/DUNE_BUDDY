@@ -77,14 +77,21 @@ class DUNEBUDDY(nn.Module):
             node_embedding=node_embedding
         )
 
-    def encode_nodes(self, x, edge_index, pos_edge_index=None, neg_edge_index=None):
-        graphs = {"all": edge_index, "pos": pos_edge_index, "neg": neg_edge_index}
+    def encode_nodes(
+        self, x, edge_index, pos_edge_index=None, neg_edge_index=None,
+        all_edge_weight=None, pos_edge_weight=None, neg_edge_weight=None,
+    ):
+        graphs = {
+            "all": (edge_index, all_edge_weight),
+            "pos": (pos_edge_index, pos_edge_weight),
+            "neg": (neg_edge_index, neg_edge_weight),
+        }
         outs = []
         for name in self.channel_names:
-            g = graphs[name]
+            g, edge_weight = graphs[name]
             if g is None:
                 raise ValueError(f"'{name}' edge index is required for dune_signed={self.dune_signed}")
-            outs.append(self.dune_encoders[name](x, g))
+            outs.append(self.dune_encoders[name](x, g, edge_weight=edge_weight))
         if len(outs) == 1:
             return outs[0]
         return self.channel_fuse(torch.cat(outs, dim=-1))
@@ -93,6 +100,7 @@ class DUNEBUDDY(nn.Module):
         self, x, edge_index, edge_label_index, sf,
         node_features=None, src_degree=None, dst_degree=None,
         RA=None, emb=None, pos_edge_index=None, neg_edge_index=None,
+        all_edge_weight=None, pos_edge_weight=None, neg_edge_weight=None,
     ):
         if edge_label_index.dim() != 2 or edge_label_index.size(0) != 2:
             raise ValueError(
@@ -103,7 +111,10 @@ class DUNEBUDDY(nn.Module):
         ):
             raise ValueError("edge_label_index contains node IDs outside x")
 
-        node_embeddings = self.encode_nodes(x, edge_index, pos_edge_index, neg_edge_index)
+        node_embeddings = self.encode_nodes(
+            x, edge_index, pos_edge_index, neg_edge_index,
+            all_edge_weight, pos_edge_weight, neg_edge_weight,
+        )
         pair_embeddings = node_embeddings[edge_label_index.t()]
 
         if node_features is None and self.buddy.use_feature:

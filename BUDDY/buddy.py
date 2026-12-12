@@ -266,7 +266,7 @@ class BUDDY(torch.nn.Module):
             self.bn_dune = torch.nn.BatchNorm1d(args.hidden_channels)
             # Ordered source/destination representation plus interaction. Unlike a
             # Hadamard product alone, this preserves edge direction.
-            self.lin_dune = Linear(3 * args.hidden_channels, args.hidden_channels)
+            self.lin_dune = Linear(4 * args.hidden_channels, args.hidden_channels)
             self.lin_dune_out = Linear(args.hidden_channels, args.hidden_channels)
         self.bn_labels = torch.nn.BatchNorm1d(self.dim)
         self.bn_RA = torch.nn.BatchNorm1d(1)
@@ -432,7 +432,8 @@ class BUDDY(torch.nn.Module):
             src_dune = dune_emb[:, 0, :]
             dst_dune = dune_emb[:, 1, :]
             ordered_pair = torch.cat(
-                [src_dune, dst_dune, src_dune * dst_dune], dim=-1
+                [src_dune, dst_dune, src_dune - dst_dune, src_dune * dst_dune],
+                dim=-1,
             )
             dune_features = self.lin_dune(ordered_pair)
             dune_features = self.lin_dune_out(dune_features)

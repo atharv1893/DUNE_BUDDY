@@ -34,7 +34,10 @@ def get_conv(conv_type, input_dim, output_dim, alpha, T=20, dropout=0, residual=
     elif conv_type == "dir-gat":
         return DirGATConv(input_dim, output_dim, heads=1, alpha=alpha)
     elif conv_type == "dir-uni":
-        return DirectedUnitaryGCNConvLayer(input_dim, output_dim, dropout=dropout, residual=residual)
+        if output_dim % 2 != 0:
+            raise ValueError("dir-uni output_dim must be even")
+        return DirectedUnitaryGCNConvLayer(
+            input_dim, output_dim // 2, dropout=dropout, residual=residual)
     else:
         raise ValueError(f"Convolution type {conv_type} not supported")
 
@@ -219,15 +222,20 @@ class DirectedUnitaryGCN(nn.Module):
         self.mlp_layers = nn.ModuleList()
         self.input_dim = num_features
         self.hidden_dim = hidden_dim
+        if hidden_dim % 2 != 0:
+            raise ValueError("hidden_dim must be even for directed unitary layers")
         self.norm = torch.nn.LayerNorm(self.input_dim)
         output_dim = num_classes
         self.num_layers = num_layers
         self.T = 8
         self.hermitian = False
         self.residual = True        
-        self.conv_layers.append(DirectedUnitaryGCNConvLayer(self.input_dim, self.hidden_dim, dropout = dropout, residual = False))
+        self.conv_layers.append(DirectedUnitaryGCNConvLayer(
+            self.input_dim, self.hidden_dim // 2, dropout=dropout, residual=False))
         for _ in range(self.num_layers):
-            self.conv_layers.append(DirectedUnitaryGCNConvLayer(self.hidden_dim, self.hidden_dim, residual = self.residual, dropout = dropout))
+            self.conv_layers.append(DirectedUnitaryGCNConvLayer(
+                self.hidden_dim, self.hidden_dim // 2,
+                residual=self.residual, dropout=dropout))
         
         for _ in range(self.num_layers + 1): # new
             self.mlp_layers.append(nn.Sequential(

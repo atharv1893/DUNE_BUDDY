@@ -42,6 +42,7 @@ ALL_STRUCTURAL_SETS = (
     "all_ii", "all_oo", "all_io", "all_oi",
     "pos_ii", "pos_oo", "neg_ii", "neg_oo",
     "pos_io", "pos_oi", "neg_io", "neg_oi",
+    "pn_io", "np_io", "pn_oi", "np_oi",
 )
 LEGACY_STRUCTURAL_SETS = ("all_ii",)
 
@@ -71,6 +72,9 @@ class ContextData:
     degrees: Optional[torch.Tensor] = None  # [N] total context degree
     pos_edges: Optional[torch.Tensor] = None
     neg_edges: Optional[torch.Tensor] = None
+    all_weights: Optional[torch.Tensor] = None
+    pos_weights: Optional[torch.Tensor] = None
+    neg_weights: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -243,7 +247,8 @@ def signed_node_features(edge_index, ratings, num_nodes):
     Per direction (in / out):
       log1p(#positive), log1p(#negative), mean rating / 10, mean |rating| / 10,
       positive fraction, log1p(#strong positive (>=5)), log1p(#strong negative (<=-5))
-    plus log1p(total degree) and an 'isolated in context' flag -> 16 features.
+    plus log1p(total degree), an 'isolated in context' flag, and four signed
+    PageRank features -> 20 features.
     No raw degrees enter the network, so no normalisation statistics are needed.
     """
     r = ratings.float()
@@ -266,12 +271,46 @@ def signed_node_features(edge_index, ratings, num_nodes):
         return feats, n_all
 
     if edge_index.numel() == 0:
-        return torch.zeros(num_nodes, 16)
+        return torch.zeros(num_nodes, 20)
     f_in, n_in = aggregate(dst)    # ratings received
     f_out, n_out = aggregate(src)  # ratings given
     total = n_in + n_out
+    pr_feats = _signed_pagerank(edge_index, ratings, num_nodes)
     return torch.cat([
-        f_in, f_out, torch.log1p(total).unsqueeze(1), (total == 0).float().unsqueeze(1)
+        f_in, f_out, torch.log1p(total).unsqueeze(1),
+        (total == 0).float().unsqueeze(1), pr_feats,
+    ], dim=1)
+
+
+def _signed_pagerank(edge_index, ratings, num_nodes, iters=15, alpha=0.85):
+    if edge_index.numel() == 0:
+        return torch.zeros(num_nodes, 4)
+
+    def pr(edges, weights):
+        if edges.numel() == 0:
+            return torch.zeros(num_nodes)
+        src, dst = edges
+        out_w = torch.bincount(src, weights=weights, minlength=num_nodes).clamp_min(1e-8)
+        norm_w = weights / out_w[src]
+        rank = torch.full((num_nodes,), 1.0 / max(num_nodes, 1), device=weights.device)
+        for _ in range(iters):
+            next_rank = torch.zeros_like(rank)
+            next_rank.index_add_(0, dst, rank[src] * norm_w)
+            rank = alpha * next_rank + (1.0 - alpha) / max(num_nodes, 1)
+        return torch.log1p(rank * num_nodes)
+
+    pos_mask = ratings > 0
+    neg_mask = ratings < 0
+    pos_edges = edge_index[:, pos_mask]
+    neg_edges = edge_index[:, neg_mask]
+    pos_weights = ratings[pos_mask].float() / 10.0
+    neg_weights = ratings[neg_mask].abs().float() / 10.0
+
+    return torch.stack([
+        pr(pos_edges, pos_weights),
+        pr(pos_edges.flip(0), pos_weights),
+        pr(neg_edges, neg_weights),
+        pr(neg_edges.flip(0), neg_weights),
     ], dim=1)
 
 
@@ -280,11 +319,21 @@ def signed_node_features(edge_index, ratings, num_nodes):
 # ---------------------------------------------------------------------------
 
 def parse_structural_set(name):
-    """'pos_io' -> ('pos', 'i', 'o'): polarity, source-side direction, dest-side direction."""
+    """Parse a structural set into the source and destination polarity/direction."""
     pol, dirs = name.split("_")
-    if pol not in ("all", "pos", "neg") or len(dirs) != 2 or any(d not in "io" for d in dirs):
+    if len(dirs) != 2 or any(d not in "io" for d in dirs):
         raise ValueError(f"Bad structural set name: {name}")
-    return pol, dirs[0], dirs[1]
+    polarity_map = {
+        "all": ("all", "all"),
+        "pos": ("pos", "pos"),
+        "neg": ("neg", "neg"),
+        "pn": ("pos", "neg"),
+        "np": ("neg", "pos"),
+    }
+    if pol not in polarity_map:
+        raise ValueError(f"Bad structural set name: {name}")
+    source_pol, dest_pol = polarity_map[pol]
+    return (source_pol, dirs[0]), (dest_pol, dirs[1])
 
 
 def build_structural_features(
@@ -309,7 +358,7 @@ def build_structural_features(
     )
     hasher = ElphHashes(args)
     parsed = [parse_structural_set(n) for n in structural_sets]
-    needed = {(pol, d) for pol, sd, dd in parsed for d in (sd, dd)}
+    needed = {pair for parsed_pair in parsed for pair in parsed_pair}
 
     masks = {"all": torch.ones_like(context_y, dtype=torch.bool),
              "pos": context_y > 0, "neg": context_y < 0}
@@ -328,9 +377,9 @@ def build_structural_features(
             out[qname] = torch.empty((0, len(parsed) * dim), dtype=torch.float32)
             continue
         feats = []
-        for pol, sd, dd in parsed:
-            ht_s, c_s = tables[(pol, sd)]
-            ht_d, c_d = tables[(pol, dd)]
+        for (source_pol, source_dir), (dest_pol, dest_dir) in parsed:
+            ht_s, c_s = tables[(source_pol, source_dir)]
+            ht_d, c_d = tables[(dest_pol, dest_dir)]
             feats.append(hasher.get_subgraph_features(
                 links, ht_s, c_s, batch_size=batch_size,
                 dst_hash_table=ht_d, dst_cards=c_d, show_progress=False,
@@ -489,6 +538,9 @@ def prepare_contexts(data: BitcoinAlphaData, cfg, hash_batch_size=100_000):
         ctx.degrees = deg
         ctx.pos_edges = ctx.context_edges[:, ctx.context_y > 0].contiguous()
         ctx.neg_edges = ctx.context_edges[:, ctx.context_y < 0].contiguous()
+        ctx.all_weights = (ctx.context_y.abs().float() / 10.0).contiguous()
+        ctx.pos_weights = (ctx.context_y[ctx.context_y > 0].float() / 10.0).contiguous()
+        ctx.neg_weights = (ctx.context_y[ctx.context_y < 0].abs().float() / 10.0).contiguous()
 
     for fold in data.folds:
         common(fold)
