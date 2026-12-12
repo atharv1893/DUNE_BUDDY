@@ -1,0 +1,130 @@
+"""Integrated DUNE + BUDDY link-prediction model (signed-aware, multi-head)."""
+
+import torch
+from torch import nn
+
+from .buddy import BUDDY
+from DUNE.dune_encoder import DUNENodeEncoder
+
+
+class DUNEBUDDY(nn.Module):
+    """
+    DUNE node encoder(s) -> BUDDY edge model.
+
+    dune_signed:
+        'none'        one DUNE encoder on the whole context graph (original behaviour)
+        'pos_neg'     separate encoders on the positive-rating and negative-rating context graphs
+        'all_pos_neg' three encoders (all, positive, negative); outputs are fused linearly
+    Optional regularised node-ID embedding branch (args.id_embedding_dim > 0).
+    forward() returns {"reg": [B], "cls": logits or None}.
+    """
+
+    def __init__(
+        self,
+        args,
+        num_node_features: int,
+        num_dune_layers: int = 2,
+        dune_dropout: float = 0.0,
+        taylor_terms: int = 8,
+        buddy_num_features: int = None,
+        node_embedding=None,
+        dune_signed: str = "none",
+        dune_jk: bool = False,
+        num_nodes: int = None,
+    ):
+        super().__init__()
+
+        if not bool(getattr(args, 'use_dune_embedding', False)):
+            raise ValueError(
+                'Set args.use_dune_embedding=True before constructing DUNEBUDDY'
+            )
+        if dune_signed not in ("none", "pos_neg", "all_pos_neg"):
+            raise ValueError("dune_signed must be none, pos_neg or all_pos_neg")
+        self.dune_signed = dune_signed
+        hidden = args.hidden_channels
+
+        def make_encoder():
+            return DUNENodeEncoder(
+                in_channels=num_node_features,
+                hidden_channels=hidden,
+                num_layers=num_dune_layers,
+                dropout=dune_dropout,
+                taylor_terms=taylor_terms,
+                jumping_knowledge=dune_jk,
+            )
+
+        names = {"none": ["all"], "pos_neg": ["pos", "neg"],
+                 "all_pos_neg": ["all", "pos", "neg"]}[dune_signed]
+        self.channel_names = names
+        self.dune_encoders = nn.ModuleDict({n: make_encoder() for n in names})
+        if len(names) > 1:
+            self.channel_fuse = nn.Linear(hidden * len(names), hidden)
+
+        self.id_embedding_dim = int(getattr(args, 'id_embedding_dim', 0))
+        if self.id_embedding_dim > 0:
+            if num_nodes is None:
+                raise ValueError("num_nodes is required for the node-ID embedding")
+            self.id_embedding = nn.Embedding(num_nodes, self.id_embedding_dim)
+            nn.init.normal_(self.id_embedding.weight, std=0.1)
+            self.id_emb_dropout = float(getattr(args, 'id_emb_dropout', 0.3))
+
+        if buddy_num_features is None:
+            buddy_num_features = num_node_features
+
+        self.buddy = BUDDY(
+            args,
+            num_features=buddy_num_features,
+            node_embedding=node_embedding
+        )
+
+    def encode_nodes(self, x, edge_index, pos_edge_index=None, neg_edge_index=None):
+        graphs = {"all": edge_index, "pos": pos_edge_index, "neg": neg_edge_index}
+        outs = []
+        for name in self.channel_names:
+            g = graphs[name]
+            if g is None:
+                raise ValueError(f"'{name}' edge index is required for dune_signed={self.dune_signed}")
+            outs.append(self.dune_encoders[name](x, g))
+        if len(outs) == 1:
+            return outs[0]
+        return self.channel_fuse(torch.cat(outs, dim=-1))
+
+    def forward(
+        self, x, edge_index, edge_label_index, sf,
+        node_features=None, src_degree=None, dst_degree=None,
+        RA=None, emb=None, pos_edge_index=None, neg_edge_index=None,
+    ):
+        if edge_label_index.dim() != 2 or edge_label_index.size(0) != 2:
+            raise ValueError(
+                'edge_label_index must have shape [2, num_candidate_links]'
+            )
+        if edge_label_index.numel() and (
+            edge_label_index.min() < 0 or edge_label_index.max() >= x.size(0)
+        ):
+            raise ValueError("edge_label_index contains node IDs outside x")
+
+        node_embeddings = self.encode_nodes(x, edge_index, pos_edge_index, neg_edge_index)
+        pair_embeddings = node_embeddings[edge_label_index.t()]
+
+        if node_features is None and self.buddy.use_feature:
+            node_features = x[edge_label_index.t()]
+
+        id_emb = None
+        if self.id_embedding_dim > 0:
+            id_emb = self.id_embedding(edge_label_index.t())            # [B, 2, d]
+            id_emb = nn.functional.dropout(id_emb, p=self.id_emb_dropout, training=self.training)
+
+        return self.buddy(
+            sf=sf,
+            node_features=node_features,
+            src_degree=src_degree,
+            dst_degree=dst_degree,
+            RA=RA,
+            emb=emb,
+            dune_emb=pair_embeddings,
+            id_emb=id_emb,
+        )
+
+
+# Backward-compatible alias for existing scripts; the architecture is DUNE + BUDDY.
+ELPHDUNE = DUNEBUDDY
