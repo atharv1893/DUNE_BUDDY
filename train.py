@@ -54,12 +54,12 @@ SIGNED_SETS = ["pos_ii", "pos_oo", "neg_ii", "neg_oo"]
 
 BASELINE = {
     # optimisation
-    "epochs": 500,
-    "learning_rate": 0.0005,
-    "weight_decay": 1e-5,
+    "epochs": 120,
+    "learning_rate": 0.0003,
+    "weight_decay": 5e-4,
     "lr_scheduler": "cosine",            # "none", "cosine", "plateau"
     # DUNE / BUDDY sizes
-    "hidden_channels": 128,
+    "hidden_channels": 64,
     "dune_layers": 2,
     "taylor_terms": 6,
     "dune_dropout": 0.0,
@@ -70,7 +70,7 @@ BASELINE = {
     "label_dropout": 0.3,              # was 0.5
     "output_scale": 10.0,
     "use_feature": True,
-    "add_normed_features": True,
+    "add_normed_features": False, #was True
     "use_zero_one": True,
     "floor_sf": True,
     # data protocol
@@ -84,8 +84,9 @@ BASELINE = {
         "pn_io", "np_io", "pn_oi", "np_oi",
     ],
     "dune_jk": True,                   # jumping-knowledge concat inside DUNE encoder
-    "id_embedding_dim": 16,             # >0 adds a regularised node-ID branch
-    "id_emb_dropout": 0.3,
+    "id_embedding_dim": 16
+    ,             # was 16
+    "id_emb_dropout": 0.3,              # was 0.3
     # fusion / raw features
     "fusion": "mlp",                   # "mlp" or "linear"
     "fusion_dropout": 0.2,
@@ -96,7 +97,7 @@ BASELINE = {
     "lambda_cls": 1.0,
     "lambda_reg": 1.0,                 # Huber regression kept as auxiliary task
     "regression_loss": "huber",        # "mse", "l1", "huber"
-    "class_weighting": "none",         # "none", "inverse_sqrt", "effective"
+    "class_weighting": "none",         # "none", "inverse_sqrt", "effective", was none before
     "class_weight_beta": 0.99,
     "class_weight_max": 10.0,          # cap after normalisation; 0 = no cap
 }
@@ -138,7 +139,6 @@ PARAMETER_SWEEP = {
     # "structural_sets": [list(LEGACY_STRUCTURAL_SETS), DIRECTIONAL_SETS, list(ALL_STRUCTURAL_SETS)],
     # "fusion": ["linear"],
     # "directional_raw_features": [False],
-    # "id_embedding_dim": [16],
     # "dune_jk": [True],
     # "cls_loss": ["none", "focal", "coral"],
     # "lambda_cls": [0.5, 2.0],
@@ -150,7 +150,7 @@ PARAMETER_SWEEP = {
     # --- original hyper-parameters ---
     "learning_rate": [0.0001, 0.0003, 0.001, 0.002],
     "weight_decay": [0.0, 1e-6, 1e-4, 1e-3],
-    "hidden_channels": [16,32, 64, 256,512],
+    "hidden_channels": [16,32,64,128, 256,512],
     "dune_layers": [1,2, 3,4],
     "taylor_terms": [1, 4, 8],
     "dune_dropout": [0.1, 0.2, 0.3,0.4,0.5,0.6],
@@ -159,9 +159,10 @@ PARAMETER_SWEEP = {
     "hll_p": [6, 10, 12],
     "feature_dropout": [0.0, 0.1, 0.2, 0.5],
     "label_dropout": [0.0, 0.1, 0.2,0.3,0.4, 0.5],
-    "output_scale": [5.0, 10.0, 15.0],
+    "output_scale": [10.0],
     "use_feature": [False],
     "add_normed_features": [True],
+    "id_embedding_dim": [8, 16],
     "use_zero_one": [False],
     "floor_sf": [False],
 }
@@ -190,7 +191,7 @@ def parse_args():
     p.add_argument("--epochs", type=int, default=BASELINE["epochs"])
     p.add_argument("--seeds", type=int, nargs="+", default=[1],
                    help="Rare-class F1 is noisy: use >= 5 seeds for conclusions.")
-    p.add_argument("--patience", type=int, default=0,
+    p.add_argument("--patience", type=int, default=30,
                    help="0 disables early stopping; otherwise validation-metric patience.")
     p.add_argument("--device", default="auto")
     p.add_argument("--hash-batch-size", type=int, default=100000)
@@ -251,7 +252,7 @@ def validate_config(cfg):
         raise ValueError("hidden_channels must be even to preserve complex DUNE phases")
     if cfg["taylor_terms"] < 1:
         raise ValueError("taylor_terms must be >= 1")
-    if cfg["max_hash_hops"] not in (1, 2, 3):
+    if cfg["max_hash_hops"] not in (1, 2, 3,4):
         raise ValueError("max_hash_hops must be one of 1, 2, 3")
     if cfg["minhash_num_perm"] < 1:
         raise ValueError("minhash_num_perm must be >= 1")
