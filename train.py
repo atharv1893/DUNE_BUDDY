@@ -96,6 +96,8 @@ BASELINE = {
     "focal_gamma": 2.0,
     "lambda_cls": 1.0,
     "lambda_reg": 1.0,                 # Huber regression kept as auxiliary task
+    "lambda_sign": 1.0,
+    "lambda_auc": 1.0,
     "regression_loss": "huber",        # "mse", "l1", "huber"
     "class_weighting": "none",         # "none", "inverse_sqrt", "effective", was none before
     "class_weight_beta": 0.99,
@@ -160,6 +162,8 @@ PARAMETER_SWEEP = {
     "feature_dropout": [0.0, 0.1, 0.2, 0.5],
     "label_dropout": [0.0, 0.1, 0.2,0.3,0.4, 0.5],
     "output_scale": [10.0],
+    "lambda_sign": [0.5, 1.0, 2.0],
+    "lambda_auc": [0.5, 1.0, 2.0],
     "use_feature": [False],
     "add_normed_features": [True],
     "id_embedding_dim": [8, 16],
@@ -278,7 +282,8 @@ def validate_config(cfg):
         raise ValueError("lr_scheduler must be none, cosine or plateau")
     if cfg["fusion"] not in {"mlp", "linear"}:
         raise ValueError("fusion must be mlp or linear")
-    if cfg["lambda_cls"] < 0 or cfg["lambda_reg"] < 0:
+    if (cfg["lambda_cls"] < 0 or cfg["lambda_reg"] < 0
+            or cfg["lambda_sign"] < 0 or cfg["lambda_auc"] < 0):
         raise ValueError("loss coefficients must be >= 0")
     if cfg["cls_loss"] == "none" and cfg["lambda_reg"] <= 0:
         raise ValueError("cls_loss='none' needs lambda_reg > 0")
@@ -417,7 +422,10 @@ def total_loss(out, y, class_ids, class_weights, cfg):
             sign_logit, is_pos.float())
         parts["auc_rank"] = pairwise_auc_loss(
             sign_logit[is_pos], sign_logit[~is_pos])
-        loss = loss + parts["bce_sign"] + parts["auc_rank"]
+        if cfg["lambda_sign"] > 0:
+            loss = loss + cfg["lambda_sign"] * parts["bce_sign"]
+        if cfg["lambda_auc"] > 0:
+            loss = loss + cfg["lambda_auc"] * parts["auc_rank"]
     return loss, parts
 
 
@@ -722,6 +730,42 @@ def degree_bucket_report(y_int, class_preds, reg_np, deg_src, deg_dst):
 
 
 
+def sign_score(reg, probs, cfg):
+    score = reg / cfg["output_scale"]
+    if probs is None:
+        return score
+    p_pos = probs[:, 10:].sum(axis=1)
+    return 0.5 * score + 0.5 * (2 * p_pos - 1)
+
+
+def best_sign_threshold(y, score):
+    from sklearn.metrics import f1_score
+
+    candidates = np.unique(np.append(
+        np.quantile(score, np.linspace(0, 1, 501)), 0.0))
+    f1s = [f1_score(y > 0, score > t, average="macro", zero_division=0)
+           for t in candidates]
+    return float(candidates[int(np.argmax(f1s))])
+
+
+def sign_metrics(y, score, t):
+    from sklearn.metrics import (
+        accuracy_score, f1_score, precision_score, recall_score,
+    )
+
+    true, pred = y > 0, score > t
+    f1 = lambda avg: float(f1_score(true, pred, average=avg, zero_division=0))
+    return {
+        "Binary_F1": f1("binary"),
+        "Macro_F1": f1("macro"),
+        "Micro_F1": f1("micro"),
+        "Accuracy": float(accuracy_score(true, pred)),
+        "Precision": float(precision_score(true, pred, zero_division=0)),
+        "Recall": float(recall_score(true, pred, zero_division=0)),
+        "sign_threshold": t,
+    }
+
+
 # ---------------------------------------------------------------------------
 # One run
 # ---------------------------------------------------------------------------
@@ -878,6 +922,11 @@ def run_single(args, cfg, seed, run_dir, logger):
     reg_t, probs_t = predict(model, data.eval_contexts, test_edges, sf_test_list, cfg)
     final_val = evaluate_predictions(y_val_np, reg_v, probs_v, cfg)
     final_test = evaluate_predictions(y_test_np, reg_t, probs_t, cfg)
+    score_v = sign_score(reg_v, probs_v, cfg)
+    score_t = sign_score(reg_t, probs_t, cfg)
+    t = best_sign_threshold(y_val_np, score_v)
+    final_val.update(sign_metrics(y_val_np, score_v, t))
+    final_test.update(sign_metrics(y_test_np, score_t, t))
 
     # Cut-points are tuned on validation only; test labels never touch them. The tuned
     # VALIDATION score is optimistic by construction - read the TEST score.
