@@ -11,11 +11,47 @@ from torch import nn
 from .directed_layers import DirectedUnitaryGCNConvLayer
 
 
+class EdgeGCNLayer(nn.Module):
+    """Lightweight edge-aware directed message passing used as an optional DUNE extension."""
+
+    def __init__(self, channels: int, edge_attr_dim: int):
+        super().__init__()
+        self.edge_mlp = nn.Sequential(
+            nn.Linear(edge_attr_dim, channels),
+            nn.ReLU(),
+            nn.Linear(channels, channels),
+        )
+        self.node_mlp = nn.Linear(channels, channels)
+        self.att_src = nn.Linear(channels, 1, bias=False)
+        self.att_dst = nn.Linear(channels, 1, bias=False)
+        self.att_edge = nn.Linear(channels, 1, bias=False)
+        self.residual = nn.Linear(channels, channels)
+
+    def forward(self, h, edge_index, edge_attr):
+        if edge_index.numel() == 0:
+            return h
+        src, dst = edge_index[0], edge_index[1]
+        edge_h = self.edge_mlp(edge_attr)
+        logits = self.att_src(h[src]) + self.att_dst(h[dst]) + self.att_edge(edge_h)
+        alpha = torch.zeros((edge_index.size(1),), dtype=h.dtype, device=h.device)
+        # Softmax separately for each destination in the directed graph.
+        for dst_id in dst.unique():
+            mask = dst == dst_id
+            alpha[mask] = torch.softmax(logits[mask].float().squeeze(-1), dim=0).to(h.dtype)
+        messages = (alpha[:, None] * (self.node_mlp(h[src]) + edge_h))
+        out = torch.zeros_like(h)
+        out.index_add_(0, dst, messages)
+        return h + self.residual(out)
+
+
 class DUNENodeEncoder(nn.Module):
     def __init__(self, in_channels: int, hidden_channels: int, num_layers: int = 2,
-                 dropout: float = 0.0, taylor_terms: int = 8, jumping_knowledge: bool = False):
+                 dropout: float = 0.0, taylor_terms: int = 8, jumping_knowledge: bool = False,
+                 edge_gcn: bool = False, edge_attr_dim: int = 2):
         super().__init__()
         self.jumping_knowledge = bool(jumping_knowledge)
+        self.edge_gcn_enabled = bool(edge_gcn)
+        self.edge_attr_dim = int(edge_attr_dim)
         if num_layers < 1:
             raise ValueError("num_layers must be >= 1")
         if hidden_channels % 2 != 0:
@@ -35,11 +71,13 @@ class DUNENodeEncoder(nn.Module):
         # With jumping knowledge the projection sees the input state and every DUNE layer output.
         out_in = hidden_channels * (num_layers + 1) if self.jumping_knowledge else hidden_channels
         self.output_projection = nn.Linear(out_in, hidden_channels)
+        self.edge_gcn = EdgeGCNLayer(hidden_channels, edge_attr_dim) if edge_gcn else None
         self.dropout = float(dropout)
 
     def forward(
         self, x: torch.Tensor, edge_index: torch.Tensor,
         edge_weight: torch.Tensor = None,
+        edge_attr: torch.Tensor = None,
     ) -> torch.Tensor:
         if x.dim() != 2:
             raise ValueError(f"x must be [num_nodes, num_features], got {tuple(x.shape)}")
@@ -55,4 +93,8 @@ class DUNENodeEncoder(nn.Module):
         if self.jumping_knowledge:
             h = torch.cat(states, dim=-1)
         h = self.output_projection(h)
+        if self.edge_gcn_enabled:
+            if edge_attr is None or edge_attr.dim() != 2 or edge_attr.size(0) != edge_index.size(1):
+                raise ValueError("edge_attr must match edge_index for Edge-GCN")
+            h = self.edge_gcn(h, edge_index, edge_attr)
         return torch.nn.functional.dropout(h, p=self.dropout, training=self.training)

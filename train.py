@@ -206,6 +206,14 @@ def parse_args():
                    help="Only used when crossfit_folds == 1 (legacy split).")
     p.add_argument("--max-runs", type=int, default=0,
                    help="Optional cap for debugging; 0 means no cap.")
+    p.add_argument("--artificial-nodes", action="store_true",
+                   help="Add an optional edge-to-artificial-node DUNE representation.")
+    p.add_argument("--edge-gcn", action="store_true",
+                   help="Add an optional edge-aware GNN layer to DUNE encoders.")
+    p.add_argument("--pretrain-dune", action="store_true",
+                   help="Pretrain DUNE with context-only link prediction before supervised training.")
+    p.add_argument("--pretrain-epochs", type=int, default=20)
+    p.add_argument("--pretrain-learning-rate", type=float, default=0.001)
     return p.parse_args()
 
 
@@ -319,6 +327,8 @@ def model_arguments(cfg):
         cls_head="ordinal" if cfg["cls_loss"] == "coral" else "softmax",
         id_embedding_dim=cfg["id_embedding_dim"],
         id_emb_dropout=cfg["id_emb_dropout"],
+        artificial_nodes=cfg.get("artificial_nodes", False),
+        edge_gcn=cfg.get("edge_gcn", False),
     )
 
 
@@ -586,8 +596,18 @@ def move_to_device(obj, device):
     return obj
 
 
+def context_edge_attributes(edge_index, ratings):
+    """Permitted context-only edge features: magnitude and sign."""
+    del edge_index
+    sign = torch.where(ratings > 0, torch.ones_like(ratings), -torch.ones_like(ratings)).float()
+    return torch.stack([ratings.abs().float() / 10.0, sign], dim=1)
+
+
 def forward_context(model, ctx, query_edges, sf, cfg):
     use_deg = cfg["add_normed_features"]
+    all_attr = context_edge_attributes(ctx.context_edges, ctx.context_y)
+    pos_attr = all_attr[ctx.context_y > 0] if ctx.context_y is not None else None
+    neg_attr = all_attr[ctx.context_y < 0] if ctx.context_y is not None else None
     return model(
         x=ctx.x,
         edge_index=ctx.context_edges,
@@ -600,6 +620,9 @@ def forward_context(model, ctx, query_edges, sf, cfg):
         all_edge_weight=ctx.all_weights,
         pos_edge_weight=ctx.pos_weights,
         neg_edge_weight=ctx.neg_weights,
+        all_edge_attr=all_attr,
+        pos_edge_attr=pos_attr,
+        neg_edge_attr=neg_attr,
     )
 
 
@@ -626,6 +649,72 @@ def predict(model, contexts, query_edges, sf_list, cfg):
     reg = torch.stack(regs).mean(0)
     probs = torch.stack(probs_list).mean(0) if probs_list else None
     return reg.cpu().numpy(), (probs.cpu().numpy() if probs is not None else None)
+
+
+def pretrain_dune(model, context, cfg, args, device):
+    """Link-prediction pretraining on one permitted supervised-context graph."""
+    edge_index = context.context_edges.to(device)
+    ratings = context.context_y.to(device)
+    x = context.x.to(device)
+    edge_attr = context_edge_attributes(edge_index, ratings)
+    edge_weight = ratings.abs().float().to(device) / 10.0
+
+    graphs = {}
+    attrs = {}
+    weights = {}
+    for name in model.channel_names:
+        if name == "all":
+            graph, attr, weight = edge_index, edge_attr, edge_weight
+        elif name == "pos":
+            mask = ratings > 0
+            graph, attr, weight = edge_index[:, mask], edge_attr[mask], edge_weight[mask]
+        else:
+            mask = ratings < 0
+            graph, attr, weight = edge_index[:, mask], edge_attr[mask], edge_weight[mask]
+        if graph.size(1):
+            graphs[name] = graph
+            attrs[name] = attr
+            weights[name] = weight
+
+    heads = torch.nn.ModuleList([
+        torch.nn.Linear(cfg["hidden_channels"], cfg["hidden_channels"], bias=False)
+        for _ in graphs
+    ]).to(device)
+    encoders = [model.dune_encoders[name] for name in graphs]
+    parameters = [p for encoder in encoders for p in encoder.parameters()] + list(heads.parameters())
+    optimizer = torch.optim.Adam(parameters, lr=args.pretrain_learning_rate)
+    rng = np.random.default_rng(1729)
+    for _ in range(args.pretrain_epochs):
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        loss = edge_index.new_tensor(0.0)
+        for name, encoder, head in zip(graphs, encoders, heads):
+            graph = graphs[name]
+            observed = set((int(u), int(v)) for u, v in graph.t().cpu().numpy())
+            negatives = []
+            attempts = 0
+            while len(negatives) < graph.size(1) and attempts < graph.size(1) * 20:
+                u = int(rng.integers(0, x.size(0)))
+                v = int(rng.integers(0, x.size(0)))
+                attempts += 1
+                if u != v and (u, v) not in observed:
+                    negatives.append((u, v))
+            if len(negatives) != graph.size(1):
+                raise RuntimeError("Could not sample enough pretraining negative edges.")
+            neg_edge_index = torch.tensor(negatives, dtype=torch.long, device=device).t()
+            emb = encoder(x, graph, edge_weight=weights[name], edge_attr=attrs[name])
+            proj = head(emb)
+            pos_score = (proj[graph[0]] * emb[graph[1]]).sum(dim=-1)
+            neg_score = (proj[neg_edge_index[0]] * emb[neg_edge_index[1]]).sum(dim=-1)
+            loss = loss + F.binary_cross_entropy_with_logits(
+                pos_score, torch.ones_like(pos_score))
+            loss = loss + F.binary_cross_entropy_with_logits(
+                neg_score, torch.zeros_like(neg_score))
+        if torch.is_grad_enabled():
+            loss.backward()
+            optimizer.step()
+    model.eval()
+    return {k: v.detach().cpu().clone() for k, v in model.dune_encoders.state_dict().items()}
 
 
 def evaluate_predictions(y_np, reg_np, probs_np, cfg):
@@ -771,6 +860,11 @@ def sign_metrics(y, score, t):
 # ---------------------------------------------------------------------------
 
 def run_single(args, cfg, seed, run_dir, logger):
+    cfg["artificial_nodes"] = bool(args.artificial_nodes)
+    cfg["edge_gcn"] = bool(args.edge_gcn)
+    cfg["pretrain_dune"] = bool(args.pretrain_dune)
+    cfg["pretrain_epochs"] = int(args.pretrain_epochs)
+    cfg["pretrain_learning_rate"] = float(args.pretrain_learning_rate)
     validate_config(cfg)
     seed_everything(seed)
     device = get_device(args.device)
@@ -850,6 +944,16 @@ def run_single(args, cfg, seed, run_dir, logger):
         num_nodes=data.num_nodes,
     ).to(device)
     logger.info("Parameters: %d", sum(p.numel() for p in model.parameters()))
+    pretrained_fold_states = None
+    if cfg["pretrain_dune"]:
+        pretrained_fold_states = []
+        for fold in data.folds:
+            pretrained_fold_states.append(pretrain_dune(model, fold, cfg, args, device))
+        torch.save({
+            "fold_states": pretrained_fold_states,
+            "config": cfg,
+        }, run_dir / "dune_pretrained.pt")
+        logger.info("DUNE link-prediction pretraining checkpoint: %s", run_dir / "dune_pretrained.pt")
 
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg["learning_rate"],
                                  weight_decay=cfg["weight_decay"])
@@ -871,6 +975,8 @@ def run_single(args, cfg, seed, run_dir, logger):
         # once per epoch and is never inside its own context graph.
         for fi in fold_rng.permutation(len(data.folds)):
             fold = data.folds[fi]
+            if pretrained_fold_states is not None:
+                model.dune_encoders.load_state_dict(pretrained_fold_states[fi])
             optimizer.zero_grad(set_to_none=True)
             out = forward_context(model, fold, fold.target_edges, fold.sf_target, cfg)
             loss, _ = total_loss(out, fold.target_y, fold.target_cls, class_weights, cfg)

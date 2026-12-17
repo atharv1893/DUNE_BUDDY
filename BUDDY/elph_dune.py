@@ -51,6 +51,8 @@ class DUNEBUDDY(nn.Module):
                 dropout=dune_dropout,
                 taylor_terms=taylor_terms,
                 jumping_knowledge=dune_jk,
+                edge_gcn=bool(getattr(args, 'edge_gcn', False)),
+                edge_attr_dim=2,
             )
 
         names = {"none": ["all"], "pos_neg": ["pos", "neg"],
@@ -59,6 +61,18 @@ class DUNEBUDDY(nn.Module):
         self.dune_encoders = nn.ModuleDict({n: make_encoder() for n in names})
         if len(names) > 1:
             self.channel_fuse = nn.Linear(hidden * len(names), hidden)
+
+        self.artificial_nodes = bool(getattr(args, 'artificial_nodes', False))
+        if self.artificial_nodes:
+            self.artificial_encoder = DUNENodeEncoder(
+                in_channels=num_node_features,
+                hidden_channels=hidden,
+                num_layers=num_dune_layers,
+                dropout=dune_dropout,
+                taylor_terms=taylor_terms,
+                jumping_knowledge=dune_jk,
+            )
+            self.artificial_fuse = nn.Linear(hidden * 2, hidden)
 
         self.id_embedding_dim = int(getattr(args, 'id_embedding_dim', 0))
         if self.id_embedding_dim > 0:
@@ -80,27 +94,51 @@ class DUNEBUDDY(nn.Module):
     def encode_nodes(
         self, x, edge_index, pos_edge_index=None, neg_edge_index=None,
         all_edge_weight=None, pos_edge_weight=None, neg_edge_weight=None,
+        all_edge_attr=None, pos_edge_attr=None, neg_edge_attr=None,
     ):
         graphs = {
-            "all": (edge_index, all_edge_weight),
-            "pos": (pos_edge_index, pos_edge_weight),
-            "neg": (neg_edge_index, neg_edge_weight),
+            "all": (edge_index, all_edge_weight, all_edge_attr),
+            "pos": (pos_edge_index, pos_edge_weight, pos_edge_attr),
+            "neg": (neg_edge_index, neg_edge_weight, neg_edge_attr),
         }
         outs = []
         for name in self.channel_names:
-            g, edge_weight = graphs[name]
+            g, edge_weight, edge_attr = graphs[name]
             if g is None:
                 raise ValueError(f"'{name}' edge index is required for dune_signed={self.dune_signed}")
-            outs.append(self.dune_encoders[name](x, g, edge_weight=edge_weight))
+            outs.append(self.dune_encoders[name](x, g, edge_weight=edge_weight, edge_attr=edge_attr))
         if len(outs) == 1:
-            return outs[0]
-        return self.channel_fuse(torch.cat(outs, dim=-1))
+            node_embeddings = outs[0]
+        else:
+            node_embeddings = self.channel_fuse(torch.cat(outs, dim=-1))
+
+        if self.artificial_nodes:
+            num_nodes = x.size(0)
+            if all_edge_attr is None:
+                raise ValueError("all_edge_attr is required for artificial nodes")
+            edge_attr = all_edge_attr
+            artificial = torch.zeros((edge_index.size(1), x.size(1)), dtype=x.dtype, device=x.device)
+            feature_count = min(2, x.size(1))
+            if feature_count:
+                artificial[:, :feature_count] = edge_attr[:, :feature_count]
+            expanded_x = torch.cat([x, artificial], dim=0)
+            artificial_ids = torch.arange(num_nodes, num_nodes + edge_index.size(1), device=x.device)
+            expanded_edge_index = torch.cat([
+                torch.stack([edge_index[0], artificial_ids]),
+                torch.stack([artificial_ids, edge_index[1]]),
+            ], dim=1)
+            artificial_embeddings = self.artificial_encoder(expanded_x, expanded_edge_index)
+            node_embeddings = self.artificial_fuse(torch.cat([
+                node_embeddings, artificial_embeddings[:num_nodes]
+            ], dim=-1))
+        return node_embeddings
 
     def forward(
         self, x, edge_index, edge_label_index, sf,
         node_features=None, src_degree=None, dst_degree=None,
         RA=None, emb=None, pos_edge_index=None, neg_edge_index=None,
         all_edge_weight=None, pos_edge_weight=None, neg_edge_weight=None,
+        all_edge_attr=None, pos_edge_attr=None, neg_edge_attr=None,
     ):
         if edge_label_index.dim() != 2 or edge_label_index.size(0) != 2:
             raise ValueError(
@@ -114,6 +152,7 @@ class DUNEBUDDY(nn.Module):
         node_embeddings = self.encode_nodes(
             x, edge_index, pos_edge_index, neg_edge_index,
             all_edge_weight, pos_edge_weight, neg_edge_weight,
+            all_edge_attr, pos_edge_attr, neg_edge_attr,
         )
         pair_embeddings = node_embeddings[edge_label_index.t()]
 
