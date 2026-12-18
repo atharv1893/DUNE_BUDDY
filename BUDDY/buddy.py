@@ -19,6 +19,35 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.WARN)
 
 
+class ModalityGatedFusion(torch.nn.Module):
+    def __init__(self, mod_dims, hidden_dim, dropout=0.2):
+        super().__init__()
+        self.projs = torch.nn.ModuleList([
+            torch.nn.Sequential(
+                Linear(dim, hidden_dim),
+                torch.nn.LayerNorm(hidden_dim),
+                torch.nn.GELU(),
+            )
+            for dim in mod_dims
+        ])
+        self.gate = Linear(hidden_dim * len(mod_dims), len(mod_dims))
+        self.out = torch.nn.Sequential(
+            torch.nn.Dropout(dropout),
+            Linear(hidden_dim, hidden_dim // 2),
+            torch.nn.GELU(),
+        )
+
+    def forward(self, modalities):
+        projected = [proj(modality) for proj, modality in zip(self.projs, modalities)]
+        concat = torch.cat(projected, dim=-1)
+        weights = torch.softmax(self.gate(concat), dim=-1)
+        fused = sum(
+            weights[:, i:i + 1] * projected[i]
+            for i in range(len(projected))
+        )
+        return self.out(fused)
+
+
 class LinkPredictor(torch.nn.Module):
     def __init__(self, args, use_embedding=False):
         super(LinkPredictor, self).__init__()
@@ -293,7 +322,25 @@ class BUDDY(torch.nn.Module):
             hidden_channels += args.hidden_channels
 
         fused_in = hidden_channels + ra_counter
-        if getattr(args, 'fusion', 'linear') == 'mlp':
+        self.modality_gated_fusion = bool(getattr(args, "modality_gated_fusion", False))
+        if self.modality_gated_fusion:
+            mod_dims = [self.dim]
+            if args.use_feature:
+                mod_dims.append(args.hidden_channels)
+            if self.node_embedding is not None:
+                mod_dims.append(args.hidden_channels)
+            if self.use_dune_embedding:
+                mod_dims.append(args.hidden_channels)
+            if self.id_embedding_dim > 0:
+                mod_dims.append(args.hidden_channels)
+            if self.use_RA:
+                mod_dims.append(1)
+            h = args.hidden_channels
+            self.modality_fusion = ModalityGatedFusion(
+                mod_dims, h, float(getattr(args, "fusion_dropout", 0.2))
+            )
+            head_in = h // 2
+        elif getattr(args, 'fusion', 'linear') == 'mlp':
             # Nonlinear fusion so sketches, node features and DUNE pair embeddings can interact.
             h = args.hidden_channels
             self.fusion = torch.nn.Sequential(
@@ -309,19 +356,7 @@ class BUDDY(torch.nn.Module):
             self.fusion = None
             head_in = fused_in
 
-        # Heads: scalar rating regression (always) and optional 20-class head.
-        self.lin = Linear(head_in, 1)
-        if self.num_classes > 0:
-            if self.cls_head_type == 'ordinal':
-                # CORAL-style rank-consistent head: one score + monotone cut-points.
-                self.ord_score = Linear(head_in, 1, bias=False)
-                self.ord_start = torch.nn.Parameter(torch.tensor(4.0))
-                self.ord_gaps = torch.nn.Parameter(
-                    torch.full((self.num_classes - 2,), -0.709))  # softplus(-0.709) ~= 0.4
-            elif self.cls_head_type == 'softmax':
-                self.cls_lin = Linear(head_in, self.num_classes)
-            else:
-                raise ValueError("cls_head must be 'softmax' or 'ordinal'")
+        self.binary_lin = Linear(head_in, 1)
 
     def propagate_embeddings_func(self, edge_index):
         num_nodes = self.node_embedding.num_embeddings
@@ -377,16 +412,6 @@ class BUDDY(torch.nn.Module):
         x = F.relu(x)
         return F.dropout(x, p=self.feature_dropout, training=self.training)
 
-    def class_logits(self, h):
-        """Class logits (softmax head) or cumulative logits P(y>k) (ordinal head)."""
-        if self.cls_head_type == 'ordinal':
-            cut = self.ord_start - torch.cat([
-                torch.zeros(1, device=h.device),
-                torch.cumsum(F.softplus(self.ord_gaps), dim=0),
-            ])                                                   # strictly decreasing, [C-1]
-            return self.ord_score(h) + cut.unsqueeze(0)          # [B, C-1]
-        return self.cls_lin(h)
-
     def embedding_forward(self, x):
         x = self.lin_emb(x)
         x = x[:, 0, :] * x[:, 1, :]
@@ -416,14 +441,21 @@ class BUDDY(torch.nn.Module):
         x = self.bn_labels(x)
         x = F.relu(x)
         x = F.dropout(x, p=self.label_dropout, training=self.training)
+        modalities = [x]
         if self.use_feature:
             if node_features is None:
                 raise ValueError('node_features is required when args.use_feature=True')
             node_features = self.feature_forward(node_features)
-            x = torch.cat([x, node_features.to(torch.float)], 1)
+            if self.modality_gated_fusion:
+                modalities.append(node_features.to(torch.float))
+            else:
+                x = torch.cat([x, node_features.to(torch.float)], 1)
         if self.node_embedding is not None:
             node_embedding = self.embedding_forward(emb)
-            x = torch.cat([x, node_embedding.to(torch.float)], 1)
+            if self.modality_gated_fusion:
+                modalities.append(node_embedding.to(torch.float))
+            else:
+                x = torch.cat([x, node_embedding.to(torch.float)], 1)
         if self.use_dune_embedding:
             if dune_emb is None:
                 raise ValueError('dune_emb is required when args.use_dune_embedding=True')
@@ -440,26 +472,31 @@ class BUDDY(torch.nn.Module):
             dune_features = self.bn_dune(dune_features)
             dune_features = F.relu(dune_features)
             dune_features = F.dropout(dune_features, p=self.feature_dropout, training=self.training)
-            x = torch.cat([x, dune_features.to(torch.float)], dim=1)
+            if self.modality_gated_fusion:
+                modalities.append(dune_features.to(torch.float))
+            else:
+                x = torch.cat([x, dune_features.to(torch.float)], dim=1)
         if self.id_embedding_dim > 0:
             if id_emb is None:
                 raise ValueError('id_emb is required when args.id_embedding_dim > 0')
-            x = torch.cat([x, self.id_forward(id_emb).to(torch.float)], dim=1)
+            id_features = self.id_forward(id_emb).to(torch.float)
+            if self.modality_gated_fusion:
+                modalities.append(id_features)
+            else:
+                x = torch.cat([x, id_features], dim=1)
         if self.use_RA:
             RA = RA.unsqueeze(-1)
             RA = self.bn_RA(RA)
-            x = torch.cat([x, RA], 1)
-        h = self.fusion(x) if self.fusion is not None else x
-        out = {"reg": self.lin(h).view(-1), "cls": None}
-        if self.num_classes > 0:
-            out["cls"] = self.class_logits(h)
-        return out
+            if self.modality_gated_fusion:
+                modalities.append(RA)
+            else:
+                x = torch.cat([x, RA], 1)
+        h = self.modality_fusion(modalities) if self.modality_gated_fusion \
+            else (self.fusion(x) if self.fusion is not None else x)
+        return {"binary": self.binary_lin(h).view(-1)}
 
     def print_params(self):
-        print(f'model bias: {self.lin.bias.item():.3f}')
+        print(f'model bias: {self.binary_lin.bias.item():.3f}')
         print('model weights')
-        for idx, elem in enumerate(self.lin.weight.squeeze()):
-            if idx < self.dim:
-                print(f'{self.idx_to_dst[idx % self.emb_dim]}: {elem.item():.3f}')
-            else:
-                print(f'feature {idx - self.dim}: {elem.item():.3f}')
+        for idx, elem in enumerate(self.binary_lin.weight.squeeze()):
+            print(f'feature {idx}: {elem.item():.3f}')

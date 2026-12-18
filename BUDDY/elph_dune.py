@@ -42,6 +42,7 @@ class DUNEBUDDY(nn.Module):
             raise ValueError("dune_signed must be none, pos_neg or all_pos_neg")
         self.dune_signed = dune_signed
         hidden = args.hidden_channels
+        self.expose_node_embeddings = bool(getattr(args, 'use_clar', False))
 
         def make_encoder():
             return DUNENodeEncoder(
@@ -59,7 +60,19 @@ class DUNEBUDDY(nn.Module):
                  "all_pos_neg": ["all", "pos", "neg"]}[dune_signed]
         self.channel_names = names
         self.dune_encoders = nn.ModuleDict({n: make_encoder() for n in names})
-        if len(names) > 1:
+        self.signed_channel_gating = (
+            dune_signed == "pos_neg"
+            and bool(getattr(args, "signed_channel_gating", False))
+        )
+        if self.signed_channel_gating:
+            self.pos_proj = nn.Linear(hidden, hidden)
+            self.neg_proj = nn.Linear(hidden, hidden)
+            self.channel_gate_net = nn.Sequential(
+                nn.Linear(hidden * 2, hidden // 2),
+                nn.GELU(),
+                nn.Linear(hidden // 2, 2),
+            )
+        elif len(names) > 1:
             self.channel_fuse = nn.Linear(hidden * len(names), hidden)
 
         self.artificial_nodes = bool(getattr(args, 'artificial_nodes', False))
@@ -109,6 +122,13 @@ class DUNEBUDDY(nn.Module):
             outs.append(self.dune_encoders[name](x, g, edge_weight=edge_weight, edge_attr=edge_attr))
         if len(outs) == 1:
             node_embeddings = outs[0]
+        elif self.signed_channel_gating:
+            h_pos = self.pos_proj(outs[0])
+            h_neg = self.neg_proj(outs[1])
+            gates = torch.softmax(
+                self.channel_gate_net(torch.cat([h_pos, h_neg], dim=-1)), dim=-1
+            )
+            node_embeddings = gates[:, 0:1] * h_pos + gates[:, 1:2] * h_neg
         else:
             node_embeddings = self.channel_fuse(torch.cat(outs, dim=-1))
 
@@ -164,7 +184,7 @@ class DUNEBUDDY(nn.Module):
             id_emb = self.id_embedding(edge_label_index.t())            # [B, 2, d]
             id_emb = nn.functional.dropout(id_emb, p=self.id_emb_dropout, training=self.training)
 
-        return self.buddy(
+        out = self.buddy(
             sf=sf,
             node_features=node_features,
             src_degree=src_degree,
@@ -174,6 +194,9 @@ class DUNEBUDDY(nn.Module):
             dune_emb=pair_embeddings,
             id_emb=id_emb,
         )
+        if self.expose_node_embeddings:
+            out["node_embeddings"] = node_embeddings
+        return out
 
 
 # Backward-compatible alias for existing scripts; the architecture is DUNE + BUDDY.
