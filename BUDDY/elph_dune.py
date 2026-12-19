@@ -74,6 +74,9 @@ class DUNEBUDDY(nn.Module):
             )
         elif len(names) > 1:
             self.channel_fuse = nn.Linear(hidden * len(names), hidden)
+            self.channel_norms = nn.ModuleList([
+                nn.LayerNorm(hidden) for _ in names
+            ])
 
         self.artificial_nodes = bool(getattr(args, 'artificial_nodes', False))
         if self.artificial_nodes:
@@ -84,6 +87,8 @@ class DUNEBUDDY(nn.Module):
                 dropout=dune_dropout,
                 taylor_terms=taylor_terms,
                 jumping_knowledge=dune_jk,
+                edge_gcn=bool(getattr(args, 'edge_gcn', False)),
+                edge_attr_dim=2,
             )
             self.artificial_fuse = nn.Linear(hidden * 2, hidden)
 
@@ -130,7 +135,10 @@ class DUNEBUDDY(nn.Module):
             )
             node_embeddings = gates[:, 0:1] * h_pos + gates[:, 1:2] * h_neg
         else:
-            node_embeddings = self.channel_fuse(torch.cat(outs, dim=-1))
+            normalized = [
+                norm(out) for norm, out in zip(self.channel_norms, outs)
+            ]
+            node_embeddings = self.channel_fuse(torch.cat(normalized, dim=-1))
 
         if self.artificial_nodes:
             num_nodes = x.size(0)
@@ -147,7 +155,14 @@ class DUNEBUDDY(nn.Module):
                 torch.stack([edge_index[0], artificial_ids]),
                 torch.stack([artificial_ids, edge_index[1]]),
             ], dim=1)
-            artificial_embeddings = self.artificial_encoder(expanded_x, expanded_edge_index)
+            expanded_edge_weight = torch.cat([all_edge_weight, all_edge_weight], dim=0)
+            expanded_edge_attr = torch.cat([all_edge_attr, all_edge_attr], dim=0)
+            artificial_embeddings = self.artificial_encoder(
+                expanded_x,
+                expanded_edge_index,
+                edge_weight=expanded_edge_weight,
+                edge_attr=expanded_edge_attr if self.artificial_encoder.edge_gcn_enabled else None,
+            )
             node_embeddings = self.artificial_fuse(torch.cat([
                 node_embeddings, artificial_embeddings[:num_nodes]
             ], dim=-1))

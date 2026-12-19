@@ -7,6 +7,7 @@ logits. Each complex layer emits concatenated real and imaginary channels.
 
 import torch
 from torch import nn
+from torch_geometric.utils import softmax
 
 from .directed_layers import DirectedUnitaryGCNConvLayer
 
@@ -33,11 +34,7 @@ class EdgeGCNLayer(nn.Module):
         src, dst = edge_index[0], edge_index[1]
         edge_h = self.edge_mlp(edge_attr)
         logits = self.att_src(h[src]) + self.att_dst(h[dst]) + self.att_edge(edge_h)
-        alpha = torch.zeros((edge_index.size(1),), dtype=h.dtype, device=h.device)
-        # Softmax separately for each destination in the directed graph.
-        for dst_id in dst.unique():
-            mask = dst == dst_id
-            alpha[mask] = torch.softmax(logits[mask].float().squeeze(-1), dim=0).to(h.dtype)
+        alpha = softmax(logits.squeeze(-1), dst, num_nodes=h.size(0)).to(h.dtype)
         messages = (alpha[:, None] * (self.node_mlp(h[src]) + edge_h))
         out = torch.zeros_like(h)
         out.index_add_(0, dst, messages)
@@ -58,6 +55,7 @@ class DUNENodeEncoder(nn.Module):
             raise ValueError("hidden_channels must be even to preserve complex DUNE phases")
         half = hidden_channels // 2
         self.input_projection = nn.Linear(in_channels, hidden_channels)
+        self.input_norm = nn.LayerNorm(hidden_channels)
         self.convs = nn.ModuleList([
             DirectedUnitaryGCNConvLayer(
                 hidden_channels, half, dropout=dropout,
@@ -85,7 +83,7 @@ class DUNENodeEncoder(nn.Module):
             raise ValueError("edge_index must have shape [2, num_edges]")
         if edge_index.numel() and (edge_index.min() < 0 or edge_index.max() >= x.size(0)):
             raise ValueError("edge_index contains node IDs outside x")
-        h = self.input_projection(x)
+        h = self.input_norm(self.input_projection(x))
         states = [h]
         for conv, norm in zip(self.convs, self.norms):
             h = norm(conv(h, edge_index, edge_weight=edge_weight))

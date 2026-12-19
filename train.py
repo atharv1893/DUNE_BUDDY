@@ -92,7 +92,7 @@ BASELINE = {
     "directional_raw_features": True,  # [x_s, x_t, x_s-x_t, x_s*x_t]
     # objective
     "lambda_cls": 1.0,
-    "lambda_auc": 1.0,
+    "lambda_auc": 0.5,
 }
 
 # Reference configuration reproducing the ORIGINAL script's behaviour.
@@ -147,7 +147,7 @@ PARAMETER_SWEEP = {
     "lambda_auc": [0.5, 1.0, 2.0],
     "use_feature": [False],
     "add_normed_features": [True],
-    "id_embedding_dim": [8, 16],
+    "id_embedding_dim": [0, 8, 16],
     "use_zero_one": [False],
     "floor_sf": [False],
 }
@@ -456,8 +456,17 @@ def pretrain_dune(model, context, cfg, args, device):
             neg_edge_index = torch.tensor(negatives, dtype=torch.long, device=device).t()
             emb = encoder(x, graph, edge_weight=weights[name], edge_attr=attrs[name])
             proj = head(emb)
-            pos_score = (proj[graph[0]] * emb[graph[1]]).sum(dim=-1)
-            neg_score = (proj[neg_edge_index[0]] * emb[neg_edge_index[1]]).sum(dim=-1)
+            pos_score = (
+                F.normalize(proj[graph[0]], dim=-1)
+                * F.normalize(emb[graph[1]], dim=-1)
+            ).sum(dim=-1)
+            neg_score = (
+                F.normalize(proj[neg_edge_index[0]], dim=-1)
+                * F.normalize(emb[neg_edge_index[1]], dim=-1)
+            ).sum(dim=-1)
+            temperature = 0.1
+            pos_score = pos_score / temperature
+            neg_score = neg_score / temperature
             loss = loss + F.binary_cross_entropy_with_logits(
                 pos_score, torch.ones_like(pos_score))
             loss = loss + F.binary_cross_entropy_with_logits(
@@ -660,14 +669,13 @@ def run_single(args, cfg, seed, run_dir, logger):
     train_binary = (to_plain_numpy(data.all_training_labels()) > 0).astype(np.int64)
     positive_count = int((train_binary == 1).sum())
     negative_count = int((train_binary == 0).sum())
-    imbalance_ratio = negative_count / max(positive_count, 1)
+    # Positive/negative BCE weighting can shift calibrated logits when an
+    # auxiliary pairwise-AUC loss is enabled. Keep BCE unweighted in that case.
     pos_weight = None
-    if imbalance_ratio < 0.67 or imbalance_ratio > 1.5:
-        pos_weight = torch.tensor(imbalance_ratio, dtype=torch.float32, device=device)
     logger.info(
         "Binary training distribution: positive=%d negative=%d pos_weight=%s",
         positive_count, negative_count,
-        "none" if pos_weight is None else f"{pos_weight.item():.4f}",
+        "none",
     )
 
     num_features = data.folds[0].x.size(1)
@@ -696,17 +704,21 @@ def run_single(args, cfg, seed, run_dir, logger):
         logger.info("DUNE link-prediction pretraining checkpoint: %s", run_dir / "dune_pretrained.pt")
 
     clar_pos_raw = clar_neg_raw = None
-    id_params = (
-        list(model.id_embedding.parameters())
-        if getattr(model, "id_embedding_dim", 0) > 0
-        else []
-    )
+    dune_params = list(model.dune_encoders.parameters())
+    dune_param_ids = {id(parameter) for parameter in dune_params}
+    id_params = list(model.id_embedding.parameters()) if hasattr(model, "id_embedding") else []
     id_param_ids = {id(parameter) for parameter in id_params}
     other_params = [parameter for parameter in model.parameters()
-                    if id(parameter) not in id_param_ids]
-    optimizer_groups = [{"params": other_params, "weight_decay": cfg["weight_decay"]}]
+                    if id(parameter) not in dune_param_ids and id(parameter) not in id_param_ids]
+    optimizer_groups = [
+        {"params": dune_params, "lr": cfg["learning_rate"] * 0.5,
+         "weight_decay": cfg["weight_decay"]},
+        {"params": other_params, "lr": cfg["learning_rate"],
+         "weight_decay": cfg["weight_decay"]},
+    ]
     if id_params:
-        optimizer_groups.append({"params": id_params, "weight_decay": 1e-2})
+        optimizer_groups.append({"params": id_params, "lr": cfg["learning_rate"],
+                                 "weight_decay": 1e-2})
     if cfg["use_clar"] and cfg["learnable_clar"]:
         def inverse_softplus(value):
             value = max(float(value), 1e-6)
@@ -716,13 +728,9 @@ def run_single(args, cfg, seed, run_dir, logger):
         optimizer_groups.append({
             "params": [clar_pos_raw, clar_neg_raw], "weight_decay": 0.0
         })
-        optimizer = torch.optim.Adam(
-            optimizer_groups, lr=cfg["learning_rate"], weight_decay=0.0
-        )
+        optimizer = torch.optim.Adam(optimizer_groups, weight_decay=0.0)
     else:
-        optimizer = torch.optim.Adam(
-            optimizer_groups, lr=cfg["learning_rate"], weight_decay=0.0
-        )
+        optimizer = torch.optim.Adam(optimizer_groups, weight_decay=0.0)
     scheduler = None
     if cfg["lr_scheduler"] == "cosine":
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg["epochs"])
@@ -756,11 +764,14 @@ def run_single(args, cfg, seed, run_dir, logger):
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss at epoch {epoch}")
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
             epoch_loss += float(loss.detach().cpu()) / len(data.folds)
 
         logits_v = predict(model, data.eval_contexts, val_edges, sf_val_list, cfg)
-        val_metrics = evaluate_binary(y_val_np, logits_v)
+        probability_v = 1.0 / (1.0 + np.exp(-np.clip(logits_v, -50, 50)))
+        epoch_threshold = best_sign_threshold(y_val_np, probability_v)
+        val_metrics = evaluate_binary(y_val_np, logits_v, epoch_threshold)
         row = {"epoch": epoch, "train_loss": epoch_loss,
                "lr": optimizer.param_groups[0]["lr"],
                **{f"val_{k}": v for k, v in val_metrics.items()
