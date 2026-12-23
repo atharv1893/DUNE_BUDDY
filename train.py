@@ -157,6 +157,7 @@ METRIC_NAMES = [
     "AUROC", "Macro_F1", "Micro_F1", "Binary_F1", "Accuracy",
     "Precision", "Recall", "Positive_Precision", "Positive_Recall",
     "Threshold", "Positive_Count", "Negative_Count", "Confusion_Matrix",
+    "Neg_Precision", "Neg_Recall", "Neg_F1",
 ]
 
 
@@ -433,6 +434,8 @@ def pretrain_dune(model, context, cfg, args, device):
         torch.nn.Linear(cfg["hidden_channels"], cfg["hidden_channels"], bias=False)
         for _ in graphs
     ]).to(device)
+    if not graphs:
+        return None
     encoders = [model.dune_encoders[name] for name in graphs]
     parameters = [p for encoder in encoders for p in encoder.parameters()] + list(heads.parameters())
     optimizer = torch.optim.Adam(parameters, lr=args.pretrain_learning_rate)
@@ -440,7 +443,7 @@ def pretrain_dune(model, context, cfg, args, device):
     for _ in range(args.pretrain_epochs):
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        loss = edge_index.new_tensor(0.0)
+        loss = x.new_tensor(0.0)
         for name, encoder, head in zip(graphs, encoders, heads):
             graph = graphs[name]
             observed = set((int(u), int(v)) for u, v in graph.t().cpu().numpy())
@@ -472,7 +475,7 @@ def pretrain_dune(model, context, cfg, args, device):
                 pos_score, torch.ones_like(pos_score))
             loss = loss + F.binary_cross_entropy_with_logits(
                 neg_score, torch.zeros_like(neg_score))
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and loss.requires_grad:
             loss.backward()
             optimizer.step()
     model.eval()
@@ -504,6 +507,9 @@ def evaluate_binary(y_np, logits_np, threshold=0.5):
         "Recall": float(recall_score(y, pred, average="binary", zero_division=0)),
         "Positive_Precision": float(precision_positive),
         "Positive_Recall": float(recall_positive),
+        "Neg_Precision": float(precision_score(y, pred, pos_label=0, zero_division=0)),
+        "Neg_Recall": float(recall_score(y, pred, pos_label=0, zero_division=0)),
+        "Neg_F1": float(f1_score(y, pred, pos_label=0, zero_division=0)),
         "Threshold": float(threshold),
         "Confusion_Matrix": confusion_matrix(y, pred, labels=[0, 1]).tolist(),
         "Positive_Count": int((y == 1).sum()),
@@ -591,8 +597,12 @@ def degree_bucket_report(y_int, class_preds, reg_np, deg_src, deg_dst):
 def best_sign_threshold(y, score):
     from sklearn.metrics import f1_score
 
+    y = np.asarray(y).reshape(-1)
+    score = np.asarray(score).reshape(-1)
+    if y.size == 0 or score.size == 0:
+        return 0.5
     candidates = np.linspace(0.05, 0.95, 181)
-    f1s = [f1_score(np.asarray(y).reshape(-1) > 0, score >= t, average="macro", zero_division=0)
+    f1s = [f1_score(y > 0, score >= t, average="macro", zero_division=0)
            for t in candidates]
     return float(candidates[int(np.argmax(f1s))])
 
@@ -694,18 +704,27 @@ def run_single(args, cfg, seed, run_dir, logger):
     logger.info("Parameters: %d", sum(p.numel() for p in model.parameters()))
     pretrained_fold_states = None
     if cfg["pretrain_dune"]:
-        pretrained_fold_states = []
-        for fold in data.folds:
-            pretrained_fold_states.append(pretrain_dune(model, fold, cfg, args, device))
-        model.dune_encoders.load_state_dict(pretrained_fold_states[0])
+        if cfg["eval_context"] == "full":
+            pretrain_context = data.eval_contexts[0]
+            logger.info("Pretraining once on the full training-partition context.")
+        else:
+            pretrain_context = data.folds[0]
+            logger.info("Pretraining once on fold 0 context; fold ensemble evaluation.")
+        pretrained_state = pretrain_dune(model, pretrain_context, cfg, args, device)
+        pretrained_fold_states = [pretrained_state]
+        if pretrained_state is not None:
+            model.dune_encoders.load_state_dict(pretrained_state)
         torch.save({
-            "fold_states": pretrained_fold_states,
+            "state_dict": pretrained_state,
+            "fold_states": [pretrained_state],
             "config": cfg,
         }, run_dir / "dune_pretrained.pt")
         logger.info("DUNE link-prediction pretraining checkpoint: %s", run_dir / "dune_pretrained.pt")
 
     clar_pos_raw = clar_neg_raw = None
     dune_params = list(model.dune_encoders.parameters())
+    if hasattr(model, "artificial_encoder"):
+        dune_params += list(model.artificial_encoder.parameters())
     dune_param_ids = {id(parameter) for parameter in dune_params}
     id_params = list(model.id_embedding.parameters()) if hasattr(model, "id_embedding") else []
     id_param_ids = {id(parameter) for parameter in id_params}
@@ -758,7 +777,8 @@ def run_single(args, cfg, seed, run_dir, logger):
                 clar_neg = torch.nn.functional.softplus(clar_neg_raw) if clar_neg_raw is not None else cfg["clar_neg"]
                 clar_loss, _, _ = clar_regularization(
                     out["node_embeddings"], fold.context_edges, data.num_nodes,
-                    s=cfg["clar_s"], pos=clar_pos, neg=clar_neg, seed=1729 + seed + fi,
+                    s=cfg["clar_s"], pos=clar_pos, neg=clar_neg,
+                    seed=1729 + seed * 10007 + epoch * 97 + fi,
                     pos_edge_index=fold.pos_edges,
                 )
                 loss = loss + clar_loss
@@ -778,7 +798,7 @@ def run_single(args, cfg, seed, run_dir, logger):
                **{f"val_{k}": v for k, v in val_metrics.items()
                   if isinstance(v, (int, float)) and v is not None}}
         history.append(row)
-        current_score = val_metrics["AUROC"]
+        current_score = float("-inf") if val_metrics["AUROC"] is None else val_metrics["AUROC"]
         current_macro_f1 = val_metrics["Macro_F1"]
 
         improved = (current_score > best_val_score + 1e-12 or
@@ -818,7 +838,15 @@ def run_single(args, cfg, seed, run_dir, logger):
     final_val = evaluate_binary(y_val_np, logits_v, threshold)
     final_test = evaluate_binary(y_test_np, logits_t, threshold)
 
-    buckets = {}
+    from diagnostics_extended import degree_bucket_binary_report
+    deg_np = torch.stack([ctx.degrees for ctx in data.eval_contexts]).mean(0).detach().cpu().numpy()
+    test_edge_np = data.test_edges.cpu().numpy()
+    buckets = {
+        "test": degree_bucket_binary_report(
+            y_test_np, logits_t, probability_t,
+            deg_np[test_edge_np[0]], deg_np[test_edge_np[1]], threshold,
+        )
+    }
 
     with (run_dir / "training_history.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(history[0].keys()))
@@ -1007,8 +1035,8 @@ def _fmt(value):
 
 def write_report(results, root, specs, seeds, mode):
     lines = [
-        "| Configuration | Seeds | Val AUROC | Val Macro-F1 | Test AUROC | Test Macro-F1 | Test Binary-F1 |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Configuration | Seeds | Val AUROC | Val Macro-F1 | Test AUROC | Test Macro-F1 | Test Binary-F1 | Test Micro-F1 | Test Neg-F1 | Test Neg-Recall |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     groups = {}
     for r in results:
@@ -1016,7 +1044,7 @@ def write_report(results, root, specs, seeds, mode):
     for name, _, _, _ in specs:
         grp = groups.get(name)
         if not grp:
-            lines.append(f"| {name} | 0 | — | — | — | — | — |")
+            lines.append(f"| {name} | 0 | — | — | — | — | — | — | — | — |")
             continue
 
         def mean(path):
@@ -1028,7 +1056,10 @@ def write_report(results, root, specs, seeds, mode):
             f"{_fmt(mean(lambda r: r['validation'].get('Macro_F1')))} | "
             f"{_fmt(mean(lambda r: r['test'].get('AUROC')))} | "
             f"{_fmt(mean(lambda r: r['test'].get('Macro_F1')))} | "
-            f"{_fmt(mean(lambda r: r['test'].get('Binary_F1')))} |")
+            f"{_fmt(mean(lambda r: r['test'].get('Binary_F1')))} | "
+            f"{_fmt(mean(lambda r: r['test'].get('Micro_F1')))} | "
+            f"{_fmt(mean(lambda r: r['test'].get('Neg_F1')))} | "
+            f"{_fmt(mean(lambda r: r['test'].get('Neg_Recall')))} |")
     lines += [
         "", "## Per-run diagnostics", "",
     ]

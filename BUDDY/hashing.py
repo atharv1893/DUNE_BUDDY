@@ -230,7 +230,7 @@ class ElphHashes(object):
         # we only keep lc values where lc <= self.hll_threshold, otherwise
         estimate_indices = retval > self.hll_threshold
         # Use HyperLogLog estimation function
-        e = (self.alpha * self.m ** 2) / torch.sum(2.0 ** (-regs[estimate_indices]), dim=1)
+        e = (self.alpha * self.m ** 2) / torch.sum(2.0 ** (-regs[estimate_indices].float()), dim=1)
         # for some reason there are two more cases
         e = self._refine_hll_count_estimate(e)
         retval[estimate_indices] = e
@@ -296,8 +296,7 @@ class ElphHashes(object):
                 features[:, 4] = cards2[:, 0] - torch.sum(features[:, 0:2], dim=1)  # (0, 1)
                 features[:, 5] = cards1[:, 0] - features[:, 0] - features[:, 2]  # (1, 0)
                 features[:, 6] = cards2[:, 1] - torch.sum(features[:, 0:5], dim=1)  # (0, 2)
-                features[:, 7] = cards1[:, 1] - features[:, 0] - torch.sum(features[:, 0:4], dim=1) - features[:,
-                                                                                                      5]  # (2, 0)
+                features[:, 7] = cards1[:, 1] - torch.sum(features[:, 0:4], dim=1) - features[:, 5]  # (2, 0)
             elif self.max_hops == 3:
                 features[:, 1] = intersections[(2, 1)] - features[:, 0]  # (2,1)
                 features[:, 2] = intersections[(1, 2)] - features[:, 0]  # (1,2)
@@ -311,8 +310,7 @@ class ElphHashes(object):
                 features[:, 10] = cards1[:, 0] - features[:, 0] - features[:, 2] - features[:, 5]  # (1, 0)
                 features[:, 11] = cards2[:, 1] - torch.sum(features[:, 0:5], dim=1) - features[:, 6] - features[:,
                                                                                                        9]  # (0, 2)
-                features[:, 12] = cards1[:, 1] - torch.sum(features[:, 0:5], dim=1) - features[:, 7] - features[:,
-                                                                                                       10]  # (2, 0)
+                features[:, 12] = cards1[:, 1] - torch.sum(features[:, 0:4], dim=1) - features[:, 5] - features[:, 7] - features[:, 10]  # (2, 0)
                 features[:, 13] = cards2[:, 2] - torch.sum(features[:, 0:9], dim=1) - features[:, 9] - features[:,
                                                                                                        11]  # (0, 3)
                 features[:, 14] = cards1[:, 2] - torch.sum(features[:, 0:9], dim=1) - features[:, 10] - features[:,
@@ -324,8 +322,8 @@ class ElphHashes(object):
                     features[:, 4] = 0
                     features[:, 5] = 0
                 elif self.max_hops == 3:  # in addition for three hops 0,2 is impossible for positive edges
-                    features[:, 4] = 0
-                    features[:, 5] = 0
+                    features[:, 9] = 0
+                    features[:, 10] = 0
                     features[:, 11] = 0
                     features[:, 12] = 0
             if self.floor_sf:  # should be more accurate, but in practice makes no difference

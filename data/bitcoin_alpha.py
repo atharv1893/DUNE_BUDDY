@@ -229,8 +229,8 @@ def split_class_support(y_by_split: Dict[str, torch.Tensor]):
 def _degree_features(edge_index, num_nodes):
     """Legacy unsigned degree features (kept for the E0 reference run)."""
     if edge_index.numel() == 0:
-        in_degree = torch.zeros(num_nodes)
-        out_degree = torch.zeros(num_nodes)
+        in_degree = torch.zeros(num_nodes, dtype=torch.float32, device=edge_index.device)
+        out_degree = torch.zeros(num_nodes, dtype=torch.float32, device=edge_index.device)
     else:
         src, dst = edge_index
         out_degree = torch.bincount(src, minlength=num_nodes).float()
@@ -271,7 +271,7 @@ def signed_node_features(edge_index, ratings, num_nodes):
         return feats, n_all
 
     if edge_index.numel() == 0:
-        return torch.zeros(num_nodes, 20)
+        return torch.zeros(num_nodes, 20, dtype=torch.float32, device=edge_index.device)
     f_in, n_in = aggregate(dst)    # ratings received
     f_out, n_out = aggregate(src)  # ratings given
     total = n_in + n_out
@@ -284,19 +284,22 @@ def signed_node_features(edge_index, ratings, num_nodes):
 
 def _signed_pagerank(edge_index, ratings, num_nodes, iters=15, alpha=0.85):
     if edge_index.numel() == 0:
-        return torch.zeros(num_nodes, 4)
+        return torch.zeros(num_nodes, 4, dtype=ratings.dtype, device=ratings.device)
 
     def pr(edges, weights):
         if edges.numel() == 0:
-            return torch.zeros(num_nodes)
+            return torch.zeros(num_nodes, dtype=weights.dtype, device=weights.device)
         src, dst = edges
-        out_w = torch.bincount(src, weights=weights, minlength=num_nodes).clamp_min(1e-8)
-        norm_w = weights / out_w[src]
+        out_w = torch.bincount(src, weights=weights, minlength=num_nodes)
+        dangling = out_w == 0
+        norm_w = weights / out_w.clamp_min(1e-8)[src]
         rank = torch.full((num_nodes,), 1.0 / max(num_nodes, 1), device=weights.device)
         for _ in range(iters):
             next_rank = torch.zeros_like(rank)
             next_rank.index_add_(0, dst, rank[src] * norm_w)
-            rank = alpha * next_rank + (1.0 - alpha) / max(num_nodes, 1)
+            dangling_mass = rank[dangling].sum()
+            n = max(num_nodes, 1)
+            rank = alpha * (next_rank + dangling_mass / n) + (1.0 - alpha) / n
         return torch.log1p(rank * num_nodes)
 
     pos_mask = ratings > 0

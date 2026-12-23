@@ -106,11 +106,31 @@ def construct_Pi_A(edge_index: torch.Tensor, edge_weight: torch.Tensor = None,
 
 def construct_Pi_A(edge_index: torch.Tensor, edge_weight: torch.Tensor = None,
                      num_nodes: int = None, dtype: torch.dtype = torch.float32):
+    if edge_index.size(1) == 0:
+        if edge_weight is not None and edge_weight.is_complex():
+            complex_dtype = edge_weight.dtype
+        elif dtype in (torch.float64, torch.complex128) or (
+            edge_weight is not None and edge_weight.dtype == torch.float64
+        ):
+            complex_dtype = torch.complex128
+        else:
+            complex_dtype = torch.complex64
+        return (torch.empty((2, 0), dtype=torch.long, device=edge_index.device),
+                torch.empty((0,), dtype=complex_dtype, device=edge_index.device))
+    if edge_weight is not None and edge_weight.is_complex():
+        complex_dtype = edge_weight.dtype
+    elif dtype in (torch.float64, torch.complex128) or (
+        edge_weight is not None and edge_weight.dtype == torch.float64
+    ):
+        complex_dtype = torch.complex128
+    else:
+        complex_dtype = torch.complex64
     if num_nodes is None:
         num_nodes = int(edge_index.max().item()) + 1
     if edge_weight is None:
-        edge_weight = torch.ones(edge_index.size(1), dtype=dtype, device=edge_index.device)
-    complex_dtype = torch.complex64 if dtype == torch.float32 else torch.complex128
+        edge_weight = torch.ones(edge_index.size(1), dtype=complex_dtype, device=edge_index.device)
+    else:
+        edge_weight = edge_weight.to(complex_dtype)
     A = torch.sparse_coo_tensor(edge_index, edge_weight,
                                 size=(num_nodes, num_nodes),
                                 dtype=complex_dtype, device=edge_index.device).coalesce()
@@ -173,7 +193,8 @@ class DirectedUnitaryGCNConvLayer(nn.Module):
 
         if x.requires_grad:
             x = checkpoint(
-                lambda t: self.model(t, edge_index, edge_weight=edge_weight), x
+                lambda t: self.model(t, edge_index, edge_weight=edge_weight),
+                x, use_reentrant=False,
             )
         else:
             x = self.model(x, edge_index, edge_weight=edge_weight)
@@ -454,10 +475,13 @@ class TaylorGCNConv(MessagePassing):
 
         for k in range(self.T):
             if x_k.requires_grad:
-                x_k = checkpoint(lambda t: self.conv(t, edge_index, edge_weight, apply_feature_lin=False), x_k) / (k+1)
+                x_k = checkpoint(
+                    lambda t: self.conv(t, edge_index, edge_weight, apply_feature_lin=False),
+                    x_k, use_reentrant=False,
+                ) / (k+1)
             else:
                 x_k = self.conv(x_k, edge_index, edge_weight, apply_feature_lin = False) / (k+1)
-            x += x_k
+            x = x + x_k
         if self.return_real:
             x = x.real
         return x
@@ -565,16 +589,26 @@ def gcn_norm(  # noqa: F811
             edge_index, edge_weight, fill_value, num_nodes)
 
     if edge_weight is None:
-        edge_weight = torch.ones((edge_index.size(1), ), dtype=dtype,
+        real_dtype = torch.float64 if dtype in (torch.float64, torch.complex128) else torch.float32
+        edge_weight = torch.ones((edge_index.size(1), ), dtype=real_dtype,
                                  device=edge_index.device)
+    else:
+        if edge_weight.is_complex():
+            edge_weight = edge_weight.real
+        real_dtype = edge_weight.dtype
 
     row, col = edge_index[0], edge_index[1]
-    idx = col if flow == 'source_to_target' else row
-    deg = scatter(edge_weight, idx, dim=0, dim_size=num_nodes, reduce='sum')
-    deg_inv_sqrt = (deg+1).pow_(-0.5)
-    deg_inv_sqrt.masked_fill_(deg_inv_sqrt == float('inf'), 0)
-    edge_weight = deg_inv_sqrt[row] * edge_weight * deg_inv_sqrt[col]
+    deg_out = scatter(edge_weight.abs(), row, dim=0, dim_size=num_nodes, reduce='sum')
+    deg_in = scatter(edge_weight.abs(), col, dim=0, dim_size=num_nodes, reduce='sum')
+    deg_out_inv_sqrt = (deg_out + 1.0).pow(-0.5)
+    deg_in_inv_sqrt = (deg_in + 1.0).pow(-0.5)
+    deg_out_inv_sqrt.masked_fill_(~torch.isfinite(deg_out_inv_sqrt), 0)
+    deg_in_inv_sqrt.masked_fill_(~torch.isfinite(deg_in_inv_sqrt), 0)
+    edge_weight = deg_out_inv_sqrt[row] * edge_weight * deg_in_inv_sqrt[col]
 
-    edge_index, edge_weight = construct_Pi_A(edge_index=edge_index, edge_weight=edge_weight)
+    edge_index, edge_weight = construct_Pi_A(
+        edge_index=edge_index, edge_weight=edge_weight,
+        num_nodes=num_nodes, dtype=real_dtype,
+    )
 
     return edge_index, edge_weight

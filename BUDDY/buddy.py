@@ -136,7 +136,7 @@ class ELPH(torch.nn.Module):
         self.init_hashes = None
         self.init_hll = None
         self.num_perm = args.minhash_num_perm
-        self.hll_size = 2 ^ args.hll_p
+        self.hll_size = 1 << args.hll_p
         # gnn things
         self.use_feature = args.use_feature
         self.feature_prop = args.feature_prop  # None, residual, cat
@@ -212,15 +212,15 @@ class ELPH(torch.nn.Module):
         @param adj_t: edge index tensor [2, num_links]
         @return:
         """
-        hash_edge_index, _ = add_self_loops(edge_index)  # unnormalised, but with self-loops
+        hash_edge_index, _ = add_self_loops(edge_index, num_nodes=x.size(0))  # unnormalised, but with self-loops
         # if this is the first call then initialise the minhashes and hlls - these need to be the same for every model call
         num_nodes, num_features = x.shape
-        if self.init_hashes == None:
+        if self.init_hashes is None:
             self.init_hashes = self.elph_hashes.initialise_minhash(num_nodes).to(x.device)
-        if self.init_hll == None:
+        if self.init_hll is None:
             self.init_hll = self.elph_hashes.initialise_hll(num_nodes).to(x.device)
         # initialise data tensors for storing k-hop hashes
-        cards = torch.zeros((num_nodes, self.num_layers))
+        cards = torch.zeros((num_nodes, self.num_layers), device=edge_index.device)
         node_hashings_table = {}
         for k in range(self.num_layers + 1):
             logger.info(f"Calculating hop {k} hashes")
@@ -309,10 +309,10 @@ class BUDDY(torch.nn.Module):
             self.lin_out = Linear(raw_mult * args.hidden_channels, args.hidden_channels)
         hidden_channels = self.dim + args.hidden_channels if self.use_feature else self.dim
         if self.node_embedding is not None:
-            self.lin_emb = Linear(args.hidden_channels,
+            self.lin_emb = Linear(self.node_embedding.embedding_dim,
                                   args.hidden_channels)
             self.lin_emb_out = Linear(args.hidden_channels, args.hidden_channels)
-            hidden_channels += self.node_embedding.embedding_dim
+            hidden_channels += args.hidden_channels
         if self.use_dune_embedding:
             hidden_channels += args.hidden_channels
         if self.id_embedding_dim > 0:
@@ -378,8 +378,7 @@ class BUDDY(torch.nn.Module):
         # but it probably doesn't matter
         normaliser = torch.sqrt(src_degree * dst_degree)
         normed_x = torch.divide(x, normaliser.unsqueeze(dim=1))
-        normed_x[torch.isnan(normed_x)] = 0
-        normed_x[torch.isinf(normed_x)] = 0
+        normed_x = torch.nan_to_num(normed_x, nan=0.0, posinf=0.0, neginf=0.0)
         return torch.cat([x, normed_x], dim=1)
 
     def feature_forward(self, x):

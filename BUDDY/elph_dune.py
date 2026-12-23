@@ -16,7 +16,8 @@ class DUNEBUDDY(nn.Module):
         'pos_neg'     separate encoders on the positive-rating and negative-rating context graphs
         'all_pos_neg' three encoders (all, positive, negative); outputs are fused linearly
     Optional regularised node-ID embedding branch (args.id_embedding_dim > 0).
-    forward() returns {"reg": [B], "cls": logits or None}.
+    forward() returns {"binary": [B]}; optionally includes
+    "node_embeddings": [N, hidden] when expose_node_embeddings is True.
     """
 
     def __init__(
@@ -42,7 +43,9 @@ class DUNEBUDDY(nn.Module):
             raise ValueError("dune_signed must be none, pos_neg or all_pos_neg")
         self.dune_signed = dune_signed
         hidden = args.hidden_channels
-        self.expose_node_embeddings = bool(getattr(args, 'use_clar', False))
+        self.expose_node_embeddings = bool(
+            getattr(args, 'use_clar', False) or getattr(args, 'expose_node_embeddings', False)
+        )
 
         def make_encoder():
             return DUNENodeEncoder(
@@ -145,8 +148,12 @@ class DUNEBUDDY(nn.Module):
             if all_edge_attr is None:
                 raise ValueError("all_edge_attr is required for artificial nodes")
             edge_attr = all_edge_attr
+            if all_edge_weight is None:
+                all_edge_weight = torch.ones(
+                    edge_index.size(1), dtype=x.dtype, device=x.device
+                )
             artificial = torch.zeros((edge_index.size(1), x.size(1)), dtype=x.dtype, device=x.device)
-            feature_count = min(2, x.size(1))
+            feature_count = min(2, x.size(1), edge_attr.size(1))
             if feature_count:
                 artificial[:, :feature_count] = edge_attr[:, :feature_count]
             expanded_x = torch.cat([x, artificial], dim=0)

@@ -27,6 +27,16 @@ class EdgeGCNLayer(nn.Module):
         self.att_dst = nn.Linear(channels, 1, bias=False)
         self.att_edge = nn.Linear(channels, 1, bias=False)
         self.residual = nn.Linear(channels, channels)
+        self.edge_mlp_rev = nn.Sequential(
+            nn.Linear(edge_attr_dim, channels),
+            nn.ReLU(),
+            nn.Linear(channels, channels),
+        )
+        self.node_mlp_rev = nn.Linear(channels, channels)
+        self.att_src_rev = nn.Linear(channels, 1, bias=False)
+        self.att_dst_rev = nn.Linear(channels, 1, bias=False)
+        self.att_edge_rev = nn.Linear(channels, 1, bias=False)
+        self.residual_rev = nn.Linear(channels, channels)
 
     def forward(self, h, edge_index, edge_attr):
         if edge_index.numel() == 0:
@@ -36,9 +46,19 @@ class EdgeGCNLayer(nn.Module):
         logits = self.att_src(h[src]) + self.att_dst(h[dst]) + self.att_edge(edge_h)
         alpha = softmax(logits.squeeze(-1), dst, num_nodes=h.size(0)).to(h.dtype)
         messages = (alpha[:, None] * (self.node_mlp(h[src]) + edge_h))
-        out = torch.zeros_like(h)
-        out.index_add_(0, dst, messages)
-        return h + self.residual(out)
+        out_in = torch.zeros_like(h)
+        out_in.index_add_(0, dst, messages.to(h.dtype))
+
+        edge_h_rev = self.edge_mlp_rev(edge_attr)
+        logits_rev = (
+            self.att_src_rev(h[dst]) + self.att_dst_rev(h[src])
+            + self.att_edge_rev(edge_h_rev)
+        )
+        alpha_rev = softmax(logits_rev.squeeze(-1), src, num_nodes=h.size(0)).to(h.dtype)
+        messages_rev = alpha_rev[:, None] * (self.node_mlp_rev(h[dst]) + edge_h_rev)
+        out_out = torch.zeros_like(h)
+        out_out.index_add_(0, src, messages_rev.to(h.dtype))
+        return h + self.residual(out_in) + self.residual_rev(out_out)
 
 
 class DUNENodeEncoder(nn.Module):
@@ -94,5 +114,7 @@ class DUNENodeEncoder(nn.Module):
         if self.edge_gcn_enabled:
             if edge_attr is None or edge_attr.dim() != 2 or edge_attr.size(0) != edge_index.size(1):
                 raise ValueError("edge_attr must match edge_index for Edge-GCN")
+            if edge_attr.size(1) != self.edge_attr_dim:
+                raise ValueError("edge_attr has the wrong feature dimension for Edge-GCN")
             h = self.edge_gcn(h, edge_index, edge_attr)
         return torch.nn.functional.dropout(h, p=self.dropout, training=self.training)
